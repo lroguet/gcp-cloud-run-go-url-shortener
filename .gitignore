@@ -7,9 +7,10 @@ coverage.out
 coverage.html
 junit.xml
 
-# Local environment and credential files
+# Local environment, deployment manifest, and credential files
 .env
 .env.*
+service.yaml
 *credentials*.json
 service-account*.json
 

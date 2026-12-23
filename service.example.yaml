@@ -1,0 +1,28 @@
+# Copy this file to service.yaml (git-ignored) and replace the placeholder values
+# before deploying with:
+#   gcloud run services replace service.yaml --region "$REGION" --project "$PROJECT_ID"
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: url-shortener
+spec:
+  template:
+    spec:
+      serviceAccountName: YOUR_SERVICE_ACCOUNT@YOUR_PROJECT_ID.iam.gserviceaccount.com
+      containers:
+      - image: YOUR_REGION-docker.pkg.dev/YOUR_PROJECT_ID/YOUR_AR_REPO/shortener
+        env:
+        - name: GOOGLE_SHEET_ID
+          value: YOUR_GOOGLE_SHEET_ID
+        # Optional: destination for requests to "/" (omit to return HTTP 404 HTML).
+        - name: HOME_REDIRECT
+          value: https://example.com
+        # Optional: destination for unmatched shortcuts (omit to return HTTP 404 plain text).
+        - name: 404_REDIRECT
+          value: https://github.com/lroguet/gcp-cloud-run-go-url-shortener
+        # Optional: specific sheet/tab name (defaults to the first tab).
+        # - name: SHEET_NAME
+        #   value: Links
+        # Optional: cache TTL duration (defaults to 5s; increase to 1m+ under higher traffic).
+        # - name: CACHE_TTL
+        #   value: 5s
