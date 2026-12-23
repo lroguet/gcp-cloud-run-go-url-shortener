@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -381,8 +382,11 @@ func TestRun(t *testing.T) {
 			t.Fatal("timed out waiting for server to start listening")
 		}
 
+		transport := &http.Transport{DisableKeepAlives: true}
+		defer transport.CloseIdleConnections()
 		client := &http.Client{
-			Timeout: 2 * time.Second,
+			Timeout:   2 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -392,6 +396,7 @@ func TestRun(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET /gh failed: %v", err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusFound {
 			t.Errorf("GET /gh: expected %d, got %d", http.StatusFound, resp.StatusCode)
@@ -404,6 +409,7 @@ func TestRun(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET /missing failed: %v", err)
 		}
+		_, _ = io.Copy(io.Discard, resp404.Body)
 		_ = resp404.Body.Close()
 		if resp404.StatusCode != http.StatusFound {
 			t.Errorf("GET /missing: expected %d, got %d", http.StatusFound, resp404.StatusCode)
@@ -419,7 +425,7 @@ func TestRun(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected clean shutdown, got error: %v", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for graceful shutdown")
 		}
 	})
@@ -495,14 +501,18 @@ func TestRun(t *testing.T) {
 		clientDone := make(chan struct{})
 		go func() {
 			defer close(clientDone)
+			transport := &http.Transport{DisableKeepAlives: true}
+			defer transport.CloseIdleConnections()
 			client := &http.Client{
-				Timeout: 2 * time.Second,
+				Timeout:   2 * time.Second,
+				Transport: transport,
 				CheckRedirect: func(*http.Request, []*http.Request) error {
 					return http.ErrUseLastResponse
 				},
 			}
 			resp, err := client.Get("http://" + addr + "/slow")
 			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 			}
 		}()
