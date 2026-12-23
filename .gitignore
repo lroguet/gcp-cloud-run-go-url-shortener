@@ -1,0 +1,23 @@
+# Binaries and compiled test artifacts
+/shortener
+*.test
+
+# Test coverage and report outputs
+coverage.out
+coverage.html
+junit.xml
+
+# Local environment and credential files
+.env
+.env.*
+*credentials*.json
+service-account*.json
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

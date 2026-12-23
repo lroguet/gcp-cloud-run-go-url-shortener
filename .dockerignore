@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+README.md
+*.yaml
+*_test.go
+**/*_test.go
+coverage.out
+coverage.html
+junit.xml
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode
+.idea
