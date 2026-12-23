@@ -241,6 +241,7 @@ Run tests, static analysis, or start the server using `make` or standard `go` co
 ```bash
 # With Make
 make test
+make coverage
 make vet
 make build
 GOOGLE_SHEET_ID="$SHEET_ID" make run

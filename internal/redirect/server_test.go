@@ -130,6 +130,19 @@ func TestPrepRedirect(t *testing.T) {
 		}
 	})
 
+	t.Run("appends overlapping query parameter keys", func(t *testing.T) {
+		base, _ := url.Parse("https://example.com/search?tag=base")
+		query := url.Values{
+			"tag": []string{"req"},
+		}
+		res := prepRedirect(base, "", query)
+
+		tags := res.Query()["tag"]
+		if len(tags) != 2 || tags[0] != "base" || tags[1] != "req" {
+			t.Errorf("expected tags [base, req], got %v", tags)
+		}
+	})
+
 	t.Run("does not mutate original base URL", func(t *testing.T) {
 		originalPath := "/base"
 		originalQuery := "init=1"
@@ -215,6 +228,24 @@ func TestServer_FindRedirect(t *testing.T) {
 			path:        "/docs/std",
 			query:       "q=bytes",
 			expectedURL: "https://pkg.go.dev/std?q=bytes",
+			expectFound: true,
+		},
+		{
+			name:        "trailing slash on single-segment shortcut",
+			path:        "/docs/",
+			expectedURL: "https://pkg.go.dev",
+			expectFound: true,
+		},
+		{
+			name:        "trailing slash on multi-segment shortcut",
+			path:        "/docs/go/",
+			expectedURL: "https://golang.org/doc",
+			expectFound: true,
+		},
+		{
+			name:        "case-insensitive shortcut preserves subpath casing",
+			path:        "/DOCS/Net/HTTP",
+			expectedURL: "https://pkg.go.dev/Net/HTTP",
 			expectFound: true,
 		},
 		{
@@ -394,6 +425,21 @@ func TestServer_Redirect(t *testing.T) {
 
 		if !body.closed.Load() {
 			t.Errorf("expected request body to be closed")
+		}
+	})
+
+	t.Run("handles nil request body without panicking", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/docs", nil)
+		req.Body = nil
+		rec := httptest.NewRecorder()
+
+		srv.redirect(rec, req)
+
+		if rec.Code != http.StatusFound {
+			t.Errorf("expected %d, got %d", http.StatusFound, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "https://pkg.go.dev" {
+			t.Errorf("expected Location 'https://pkg.go.dev', got %q", loc)
 		}
 	})
 

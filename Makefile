@@ -1,10 +1,14 @@
-.PHONY: help test vet build run
+.PHONY: help test coverage vet build run
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 
 test: ## Run unit tests with race detector
 	go test -v -race ./...
+
+coverage: ## Run tests and print per-function coverage report
+	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
 
 vet: ## Run go vet static analysis
 	go vet ./...

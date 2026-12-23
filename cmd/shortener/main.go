@@ -93,62 +93,86 @@ func newLogger(w io.Writer) *slog.Logger {
 	}))
 }
 
-func main() {
-	slog.SetDefault(newLogger(os.Stdout))
+type runDeps struct {
+	getenv          func(string) string
+	newProvider     func(ctx context.Context, sheetID, sheetName string) (redirect.DataProvider, error)
+	listen          func(addr string) (net.Listener, error)
+	shutdownTimeout time.Duration
+	onListening     func(addr string)
+}
 
-	cfg, err := loadConfig(os.Getenv)
+func run(ctx context.Context, deps runDeps) error {
+	cfg, err := loadConfig(deps.getenv)
 	if err != nil {
-		slog.Error("invalid configuration", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	sheetsProv, err := sheets.NewProvider(ctx, cfg.googleSheetID, cfg.sheetName)
+	sheetsProv, err := deps.newProvider(ctx, cfg.googleSheetID, cfg.sheetName)
 	if err != nil {
-		slog.Error("failed to initialize Google Sheets provider", "err", err)
-		stop()
-		os.Exit(1)
+		return fmt.Errorf("failed to initialize Google Sheets provider: %w", err)
+	}
+
+	addr := net.JoinHostPort(cfg.listenAddr, cfg.port)
+	ln, err := deps.listen(addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
 
 	db := redirect.NewCachedURLMap(cfg.cacheTTL, sheetsProv)
 	srv := redirect.NewServer(db, cfg.homeRedirect, cfg.fourZeroFourRedirect)
-	httpSrv := redirect.NewHTTPServer(net.JoinHostPort(cfg.listenAddr, cfg.port), srv)
+	httpSrv := redirect.NewHTTPServer(ln.Addr().String(), srv)
+
+	if deps.onListening != nil {
+		deps.onListening(ln.Addr().String())
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("starting HTTP server", "addr", httpSrv.Addr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
+		slog.Info("starting HTTP server", "addr", ln.Addr().String())
+		errCh <- httpSrv.Serve(ln)
 	}()
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			slog.Error("HTTP server failed", "err", err)
-			stop()
-			os.Exit(1)
-		}
+		return fmt.Errorf("HTTP server failed: %w", err)
 	case <-ctx.Done():
 		slog.Info("shutting down HTTP server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), deps.shutdownTimeout)
 		defer cancel()
 
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			slog.Error("HTTP server shutdown failed", "err", err)
-			cancel()
-			stop()
-			os.Exit(1)
+			_ = httpSrv.Close()
+			<-errCh
+			return fmt.Errorf("HTTP server shutdown failed: %w", err)
 		}
-		if err := <-errCh; err != nil {
-			slog.Error("HTTP server exited with error", "err", err)
-			cancel()
-			stop()
-			os.Exit(1)
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("HTTP server exited with error: %w", err)
 		}
 		slog.Info("HTTP server stopped gracefully")
+		return nil
+	}
+}
+
+func main() {
+	slog.SetDefault(newLogger(os.Stdout))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	deps := runDeps{
+		getenv: os.Getenv,
+		newProvider: func(ctx context.Context, sheetID, sheetName string) (redirect.DataProvider, error) {
+			return sheets.NewProvider(ctx, sheetID, sheetName)
+		},
+		listen: func(addr string) (net.Listener, error) {
+			return net.Listen("tcp", addr)
+		},
+		shutdownTimeout: defaultShutdownTimeout,
+	}
+
+	if err := run(ctx, deps); err != nil {
+		slog.Error("server exited with error", "err", err)
+		stop()
+		os.Exit(1)
 	}
 }

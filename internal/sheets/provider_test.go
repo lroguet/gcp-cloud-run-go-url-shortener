@@ -89,6 +89,21 @@ func TestNewProvider(t *testing.T) {
 			t.Fatal("expected initialized provider and sheets.Service")
 		}
 	})
+
+	t.Run("fails when Google Sheets client initialization fails", func(t *testing.T) {
+		p, err := NewProvider(
+			ctx,
+			"test-sheet-id",
+			"Shortcuts",
+			option.WithAuthCredentialsJSON(option.ServiceAccount, []byte("not-valid-json")),
+		)
+		if err == nil {
+			t.Fatalf("expected error for invalid credentials JSON, got provider: %v", p)
+		}
+		if !strings.Contains(err.Error(), "unable to initialize Google Sheets client") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
 }
 
 func TestProvider_Query_Validation(t *testing.T) {
@@ -307,4 +322,49 @@ func TestProvider_Query_Errors(t *testing.T) {
 			t.Fatal("expected timeout error, got nil")
 		}
 	})
+}
+
+func TestProvider_Query_DefaultTimeoutFallback(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "zero timeout falls back to default", timeout: 0},
+		{name: "negative timeout falls back to default", timeout: -5 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(sheetsapi.ValueRange{
+					Values: [][]interface{}{
+						{"gh", "https://github.com"},
+					},
+				})
+			}))
+			defer mockServer.Close()
+
+			p, err := NewProvider(
+				context.Background(),
+				"test-sheet-id",
+				"",
+				option.WithEndpoint(mockServer.URL),
+				option.WithoutAuthentication(),
+				option.WithHTTPClient(mockServer.Client()),
+			)
+			if err != nil {
+				t.Fatalf("failed to create provider: %v", err)
+			}
+
+			p.timeout = tc.timeout
+			rows, err := p.Query(context.Background())
+			if err != nil {
+				t.Fatalf("expected Query to succeed with fallback timeout, got error: %v", err)
+			}
+			if len(rows) != 1 || rows[0][0] != "gh" {
+				t.Errorf("unexpected rows: %v", rows)
+			}
+		})
+	}
 }

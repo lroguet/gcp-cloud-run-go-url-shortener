@@ -270,6 +270,7 @@ func TestParseURLMap(t *testing.T) {
 				{"invalid1", 456},
 				{"invalid2", nil},
 				{"invalid3", ""},
+				{"invalid4", "   \t\n"},
 				{"valid", "https://valid.com"},
 			},
 			expected: map[string]string{
@@ -763,6 +764,59 @@ func TestCachedURLMap(t *testing.T) {
 		}
 		if !errors.Is(err, expectedErr) && err.Error() != expectedErr.Error() {
 			t.Errorf("expected error %v, got %v", expectedErr, err)
+		}
+	})
+
+	t.Run("cold start failure does not poison cache on immediate retry", func(t *testing.T) {
+		provider := &mockDataProvider{
+			err: errors.New("temporary failure"),
+		}
+		c := NewCachedURLMap(time.Hour, provider)
+
+		if _, err := c.Get(ctx, "docs"); err == nil {
+			t.Fatal("expected initial cold-start error, got nil")
+		}
+
+		provider.SetResult([][]interface{}{
+			{"docs", "https://golang.org/recovered"},
+		}, nil)
+
+		u, err := c.Get(ctx, "docs")
+		if err != nil {
+			t.Fatalf("expected immediate retry to succeed, got error: %v", err)
+		}
+		if u == nil || u.String() != "https://golang.org/recovered" {
+			t.Errorf("expected https://golang.org/recovered, got %v", u)
+		}
+		if provider.CallCount() != 2 {
+			t.Errorf("expected 2 provider calls, got %d", provider.CallCount())
+		}
+	})
+
+	t.Run("detaches refresh from canceled caller context", func(t *testing.T) {
+		var queryCtxErr error
+		provider := &mockDataProvider{
+			onQuery: func(qctx context.Context) ([][]interface{}, error) {
+				queryCtxErr = qctx.Err()
+				return [][]interface{}{
+					{"docs", "https://golang.org/detached"},
+				}, nil
+			},
+		}
+		c := NewCachedURLMap(time.Minute, provider)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		u, err := c.Get(canceledCtx, "docs")
+		if err != nil {
+			t.Fatalf("expected refresh to succeed despite canceled caller ctx, got %v", err)
+		}
+		if queryCtxErr != nil {
+			t.Errorf("expected provider query ctx to be detached from cancellation, got %v", queryCtxErr)
+		}
+		if u == nil || u.String() != "https://golang.org/detached" {
+			t.Errorf("expected https://golang.org/detached, got %v", u)
 		}
 	})
 
