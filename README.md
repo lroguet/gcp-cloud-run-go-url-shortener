@@ -1,3 +1,5 @@
+![Codecov](https://img.shields.io/codecov/c/github/lroguet/gcp-cloud-run-go-url-shortener)
+
 # Cloud Run Go URL Shortener
 A lightweight, serverless URL shortener and dynamic redirector service written in Go and deployed on **Google Cloud Run**, using a **Google Sheet** as its backend database.
 
@@ -8,6 +10,49 @@ The Google Sheet stores shortcut mappings across two columns (`A:B`):
 - **Column B (Destination URL)**: Target URL using `http://` or `https://`. Header rows, blank rows, and rows with invalid URLs are ignored.
 
 Subpaths appended to a shortcut (e.g., `/<shortcut>/extra/path`) are forwarded onto the destination URL, and original query parameters are preserved.
+
+## Google Sheet Setup
+
+### Finding the Sheet ID
+Open your Google Sheet in a browser and look at the URL in the address bar:
+
+```text
+https://docs.google.com/spreadsheets/d/<SHEET_ID>/edit#gid=0
+```
+
+The **Sheet ID** is the value between `/d/` and `/edit`. Use this value for the `GOOGLE_SHEET_ID` environment variable (and replace `YOUR_GOOGLE_SHEET_ID` in `service.yaml`).
+
+> **Note:** By default, the service reads from the first tab of the spreadsheet. To use a specific tab instead, set `SHEET_NAME` to the tab name shown at the bottom of the sheet.
+
+### Creating a Least-Privilege GCP Service Account
+Create a dedicated service account for the Cloud Run service rather than reusing the default Compute Engine service account:
+
+```bash
+gcloud iam service-accounts create YOUR_SERVICE_ACCOUNT \
+  --display-name="Cloud Run URL Shortener" \
+  --project YOUR_PROJECT_ID
+```
+
+This creates `YOUR_SERVICE_ACCOUNT@YOUR_PROJECT_ID.iam.gserviceaccount.com`, which matches `serviceAccountName` in `service.yaml`.
+
+- **No GCP IAM roles required:** Do not grant any project-level IAM roles to this service account. Google Sheets access is governed exclusively by the Sheet's sharing settings, Cloud Run forwards `stdout` logs to Cloud Logging automatically, and container images are pulled by the Cloud Run Service Agent.
+- **Deployer permission:** The user or CI/CD identity running `gcloud run services replace` only needs `iam.serviceAccounts.actAs` (included in `roles/iam.serviceAccountUser`, as well as project Owner/Editor roles) on this service account.
+
+### Sharing the Sheet with the GCP Service Account
+The Cloud Run service authenticates to the Google Sheets API using its configured GCP service account and only requires **read-only** access:
+
+1. Ensure the **Google Sheets API** is enabled in your GCP project:
+   ```bash
+   gcloud services enable sheets.googleapis.com --project YOUR_PROJECT_ID
+   ```
+2. Copy the service account email address (`YOUR_SERVICE_ACCOUNT@YOUR_PROJECT_ID.iam.gserviceaccount.com`). If you are reusing an existing service account, you can find it in the Google Cloud Console under **IAM & Admin → Service Accounts** or list service accounts via CLI:
+   ```bash
+   gcloud iam service-accounts list --project YOUR_PROJECT_ID
+   ```
+3. Open your Google Sheet and click **Share** in the top-right corner.
+4. Paste the full service account email address into the **Add people, groups, and calendar events** input.
+5. Set its role to **Viewer** (read-only access is sufficient).
+6. Uncheck **Notify people** (service accounts cannot receive email) and click **Share**.
 
 ## Configuration (Environment Variables)
 
@@ -40,7 +85,7 @@ gcloud builds submit \
 ```
 
 ## Deploy
-Update the placeholder values (`YOUR_PROJECT_ID`, `YOUR_REGION`, `YOUR_AR_REPO`, `YOUR_SERVICE_ACCOUNT`, `YOUR_GOOGLE_SHEET_ID`, and redirect URLs) in `service.yaml` and share your Google Sheet (read-only) with the configured service account, then run:
+Update the placeholder values (`YOUR_PROJECT_ID`, `YOUR_REGION`, `YOUR_AR_REPO`, `YOUR_SERVICE_ACCOUNT`, `YOUR_GOOGLE_SHEET_ID`, and redirect URLs) in `service.yaml` (see [Google Sheet Setup](#google-sheet-setup) for finding your Sheet ID and sharing the Sheet with the service account), then run:
 
 ```bash
 gcloud run services replace service.yaml \
