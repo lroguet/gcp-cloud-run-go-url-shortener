@@ -5,12 +5,47 @@ apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
   name: url-shortener
+  # Optional: restrict ingress when fronted by an External Application Load Balancer + Cloud Armor.
+  # annotations:
+  #   run.googleapis.com/ingress: internal-and-cloud-load-balancing
 spec:
   template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        # Cap max instances to protect the Google Sheets API 60 reads/min/user quota.
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/cpu-throttling: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
     spec:
+      containerConcurrency: 100
+      # Aligned with the HTTP server WriteTimeout (15s).
+      timeoutSeconds: 15
       serviceAccountName: YOUR_SERVICE_ACCOUNT@YOUR_PROJECT_ID.iam.gserviceaccount.com
       containers:
-      - image: YOUR_REGION-docker.pkg.dev/YOUR_PROJECT_ID/YOUR_AR_REPO/shortener
+      # Prefer an immutable image tag or @sha256:... digest in production.
+      - image: YOUR_REGION-docker.pkg.dev/YOUR_PROJECT_ID/YOUR_AR_REPO/shortener:YOUR_IMAGE_TAG
+        ports:
+        - containerPort: 8080
+        resources:
+          limits:
+            cpu: "1000m"
+            memory: "256Mi"
+        startupProbe:
+          httpGet:
+            path: /_healthz
+            port: 8080
+          initialDelaySeconds: 0
+          timeoutSeconds: 3
+          periodSeconds: 5
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /_healthz
+            port: 8080
+          timeoutSeconds: 3
+          periodSeconds: 30
+          failureThreshold: 3
         env:
         - name: GOOGLE_SHEET_ID
           value: YOUR_GOOGLE_SHEET_ID
@@ -23,6 +58,7 @@ spec:
         # Optional: specific sheet/tab name (defaults to the first tab).
         # - name: SHEET_NAME
         #   value: Links
-        # Optional: cache TTL duration (defaults to 5s; increase to 1m+ under higher traffic).
-        # - name: CACHE_TTL
-        #   value: 5s
+        # Optional: cache TTL duration (defaults to 5s; 30s+ is recommended under multiple
+        # instances to stay within Google Sheets API read quotas).
+        - name: CACHE_TTL
+          value: "30s"

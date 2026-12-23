@@ -18,7 +18,9 @@ A lightweight, serverless URL shortener and dynamic redirector written in Go for
 - [Configuration](#configuration)
 - [Local Development & Testing](#local-development--testing)
 - [Custom Domain (Optional)](#custom-domain-optional)
+- [Security](#security)
 - [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
 - [License](#license)
 
 ---
@@ -27,10 +29,10 @@ A lightweight, serverless URL shortener and dynamic redirector written in Go for
 
 - **Zero-database operations** — Add, edit, or remove shortcuts directly in a Google Sheet with no redeploy.
 - **Smart prefix routing** — Case-insensitive matching, longest-prefix multi-segment shortcuts, subpath forwarding, and query parameter preservation.
-- **Resilient caching** — In-memory TTL cache with stale-while-revalidate fallback so temporary Google Sheets API errors do not break redirects.
-- **Instant link updates** — Uses `302 Found` redirects so browsers do not permanently cache old destinations when you edit the Sheet.
-- **Minimal & secure** — Runs as a static Go binary in a `distroless/static-debian12:nonroot` container, validates `http://` / `https://` targets, and requires **zero GCP IAM roles** on its runtime service account.
-- **Cloud-native observability** — Emits structured JSON logs formatted for Cloud Logging (`severity` field) and shuts down gracefully on `SIGTERM`.
+- **Resilient caching** — In-memory TTL cache with singleflight cold-start deduplication, non-blocking stale reads during concurrent refreshes, and stale-if-error fallback with capped exponential backoff so temporary Google Sheets API errors do not break redirects.
+- **Instant link updates** — Uses `302 Found` redirects with `Cache-Control: no-store` so browsers do not cache old destinations when you edit the Sheet.
+- **Minimal & secure** — Runs as a static Go binary in `distroless/static-debian12:nonroot`, validates `http://` / `https://` targets, sets defensive HTTP headers, redacts query parameters from redirect logs, and requires **zero GCP IAM roles** on its runtime service account.
+- **Cloud-native observability & probes** — Emits Cloud Logging–compatible JSON logs (`severity` with `WARN` mapped to `WARNING`, `message`, and structured `http.Server` error logs), exposes `/_healthz` for Cloud Run probes, and shuts down gracefully on `SIGTERM`.
 
 ---
 
@@ -44,29 +46,41 @@ flowchart LR
     GS -->|"Columns A:B (or stale cache on error)"| CR
 ```
 
+When the cache is cold, concurrent requests are deduplicated into a single Google Sheets fetch (if that initial fetch fails before the cache is ever populated, the server returns HTTP `500`). Once warm, an expired TTL triggers a synchronous refresh on the arriving request while concurrent requests receive stale cached data immediately. On transient Sheets API errors, the server continues serving stale entries and retries with exponential backoff capped at `max(CACHE_TTL, 5m)`.
+
+### Package Layout
+
+- `cmd/shortener` — Entrypoint, fail-fast environment configuration, Cloud Logging JSON logger setup, and graceful HTTP server lifecycle.
+- `internal/redirect` — HTTP handler (`/_healthz`, prefix routing, defensive headers, query-redacted logging), URL validation, and TTL cache.
+- `internal/sheets` — Read-only Google Sheets API client fetching columns `A:B`.
+
 ---
 
 ## Google Sheet Format
 
-Store your shortcut mappings in columns `A` and `B` of a Google Sheet:
+Store your shortcut mappings in columns `A` and `B` of a Google Sheet. Extra columns (`C+`) are ignored and can be used for notes or descriptions:
 
-| Column A (Shortcut) | Column B (Destination URL) |
-| --- | --- |
-| `Shortcut` | `Destination URL` *(header row is ignored automatically)* |
-| `gh` | `https://github.com/lroguet/gcp-cloud-run-go-url-shortener` |
-| `docs` | `https://pkg.go.dev` |
-| `docs/go` | `https://go.dev/doc` |
+| Column A (Shortcut) | Column B (Destination URL) | Column C (Notes — ignored) |
+| --- | --- | --- |
+| `Shortcut` | `Destination URL` *(header row is skipped with a warning)* | `Description` |
+| `gh` | `https://github.com/lroguet/gcp-cloud-run-go-url-shortener` | `Project repo` |
+| `docs` | `https://pkg.go.dev` | `Go packages` |
+| `docs/go` | `https://go.dev/doc` | `Go official docs` |
 
 ### Parsing Rules
 
+- **Columns `A:B` only**: Only columns `A` and `B` are read; columns `C+` are ignored.
 - **Case-insensitive & trimmed**: Leading/trailing whitespace and `/` characters are stripped from shortcuts (e.g., ` /Docs/ ` matches `/docs`).
-- **Validated targets**: Only absolute `http://` and `https://` URLs with a non-empty host are loaded. Header rows, blank rows, and invalid URLs are skipped (with a warning logged).
-- **Duplicate shortcuts**: If the same shortcut appears multiple times, the last row wins (with a warning logged).
+- **Silent skips**: Blank, short (fewer than 2 columns), or non-string rows are skipped silently.
+- **Validated targets**: Only absolute `http://` and `https://` URLs with a non-empty hostname (rejecting hostless URLs like `http://:80`) are loaded. Rows with an invalid Column B — including a header row like `Shortcut | Destination URL` — are skipped with a `WARNING` log entry (`skipping invalid shortcut URL`).
+- **Duplicate shortcuts**: If the same shortcut appears multiple times, the last row wins and a `WARNING` log entry (`duplicate shortcut, overwriting previous value`) is logged.
+- **Fail-fast startup**: The server exits immediately at startup if `GOOGLE_SHEET_ID` is missing or if `CACHE_TTL`, `HOME_REDIRECT`, or `404_REDIRECT` is invalid.
 
 ### Redirect Behavior Examples
 
 | Incoming Request | Result | Reason |
 | --- | --- | --- |
+| `GET /_healthz` *(or `HEAD`)* | `200 OK` | Health check probe (does not query Google Sheets) |
 | `GET /gh` | `302` → `https://github.com/lroguet/gcp-cloud-run-go-url-shortener` | Exact match |
 | `GET /DOCS` | `302` → `https://pkg.go.dev` | Case-insensitive match |
 | `GET /docs/go` | `302` → `https://go.dev/doc` | Longest-prefix multi-segment match |
@@ -162,6 +176,8 @@ gcloud run deploy url-shortener \
 
 #### Option B: Declarative Manifest (`service.example.yaml`)
 
+`service.example.yaml` includes production-ready defaults (`maxScale: "5"`, `containerConcurrency: 100`, `timeoutSeconds: 15`, `CACHE_TTL: "30s"`, and `startupProbe`/`livenessProbe` on `/_healthz`). Bounding `maxScale` alongside `CACHE_TTL` caps total Google Sheets API read requests across instances during traffic spikes.
+
 1. Create an Artifact Registry Docker repository (first time only):
    ```bash
    gcloud artifacts repositories create "$AR_REPO" \
@@ -169,33 +185,41 @@ gcloud run deploy url-shortener \
      --location="$REGION" \
      --project="$PROJECT_ID"
    ```
-2. Build and push the container image:
+2. Build and push a **tagged** container image (e.g., using the Git commit SHA):
    ```bash
+   export IMAGE_TAG="$(git rev-parse --short HEAD)"
+
    gcloud builds submit \
-     --tag "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/shortener" \
+     --tag "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/shortener:${IMAGE_TAG}" \
      --project "$PROJECT_ID"
    ```
-3. Copy `service.example.yaml` to `service.yaml` (git-ignored so real IDs are never committed) and replace the placeholder values:
+   > [!TIP]
+   > Always use an explicit tag (such as a Git SHA or release version) instead of relying on an untagged `:latest` reference — `gcloud run services replace` may not roll out a new revision if the image string in `service.yaml` has not changed.
+3. Copy `service.example.yaml` to `service.yaml` (git-ignored so real IDs are never committed) and replace the placeholder values, including `:YOUR_IMAGE_TAG`:
    ```bash
    cp service.example.yaml service.yaml
    ```
-4. Deploy the service and apply the public invoker policy:
+4. Deploy the service and grant public invoker access:
    ```bash
    gcloud run services replace service.yaml \
      --region "$REGION" \
      --project "$PROJECT_ID"
 
-   gcloud run services set-iam-policy url-shortener policy.yaml \
+   gcloud run services add-iam-policy-binding url-shortener \
+     --member="allUsers" \
+     --role="roles/run.invoker" \
      --region "$REGION" \
      --project "$PROJECT_ID"
    ```
+   > [!NOTE]
+   > `add-iam-policy-binding` adds public access without disturbing other IAM bindings on the service. If you prefer declarative IAM via `policy.yaml` (`gcloud run services set-iam-policy url-shortener policy.yaml`), be aware that `set-iam-policy` **replaces all existing IAM bindings** on the service.
 
 > [!WARNING]
-> Both `--allow-unauthenticated` and `policy.yaml` grant `roles/run.invoker` to `allUsers`, making the URL shortener publicly accessible without authentication. In corporate GCP organizations with the **Domain Restricted Sharing** policy enabled, this step may be blocked unless an exception is configured.
+> Granting `roles/run.invoker` to `allUsers` (via `--allow-unauthenticated`, `add-iam-policy-binding`, or `policy.yaml`) makes the URL shortener publicly accessible without authentication. In corporate GCP organizations with the **Domain Restricted Sharing** policy enabled, this step may be blocked unless an exception is configured.
 
 ### 5. Verify Deployment
 
-Fetch your service URL and test a shortcut from your Sheet:
+Fetch your service URL and test both the health probe and a shortcut from your Sheet:
 
 ```bash
 SERVICE_URL=$(gcloud run services describe url-shortener \
@@ -203,50 +227,74 @@ SERVICE_URL=$(gcloud run services describe url-shortener \
   --project "$PROJECT_ID" \
   --format 'value(status.url)')
 
+curl -I "${SERVICE_URL}/_healthz"
 curl -I "${SERVICE_URL}/gh"
 ```
 
-You should see an `HTTP/2 302` response with a `location:` header pointing to your destination URL.
+`/_healthz` should return `HTTP/2 200` and `/gh` should return `HTTP/2 302` with a `location:` header pointing to your destination URL.
 
 ---
 
 ## Configuration
 
+The server validates `GOOGLE_SHEET_ID`, `CACHE_TTL`, `HOME_REDIRECT`, and `404_REDIRECT` at startup and exits immediately if any value is invalid.
+
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `GOOGLE_SHEET_ID` | Yes | — | ID of the Google Sheet containing the URL mappings. |
 | `SHEET_NAME` | No | *(first tab)* | Optional tab name within the spreadsheet. |
-| `HOME_REDIRECT` | No | — | Destination URL for `/`. When unset, returns HTTP `404` HTML. |
-| `404_REDIRECT` | No | — | Destination URL for unmatched shortcuts. When unset, returns HTTP `404` plain text (`service.example.yaml` pre-populates the GitHub repository URL). |
-| `CACHE_TTL` | No | `5s` | Duration to cache Sheet mappings (positive Go duration, e.g., `5s`, `1m`). |
+| `HOME_REDIRECT` | No | — | Absolute `http://`/`https://` destination URL for `/`. When unset, returns HTTP `404` HTML. |
+| `404_REDIRECT` | No | — | Absolute `http://`/`https://` destination URL for unmatched shortcuts. When unset, returns HTTP `404` plain text (`service.example.yaml` pre-populates the GitHub repository URL). |
+| `CACHE_TTL` | No | `5s` | Duration to cache Sheet mappings (positive Go duration, e.g., `30s`, `1m`). `service.example.yaml` sets `30s`. |
 | `PORT` | No | `8080` | Port to listen on. |
 | `LISTEN_ADDR` | No | *(all interfaces)* | Optional host/IP address to bind to (combined with `PORT`, e.g., `127.0.0.1`). |
 
 > [!TIP]
-> **Tuning `CACHE_TTL`**: The `5s` default makes Sheet edits visible almost immediately. Under higher traffic or multiple Cloud Run instances, increasing `CACHE_TTL` (e.g., `1m`–`5m`) reduces Sheets API calls and helps stay well within Google Sheets API per-minute read quotas.
+> **Tuning `CACHE_TTL`**: The `5s` code default makes Sheet edits visible almost immediately. Under higher traffic or multiple Cloud Run instances, increasing `CACHE_TTL` (e.g., `30s`–`5m`) and capping `maxScale` reduces Sheets API calls and helps stay well within per-minute read quotas.
 
 ---
 
 ## Local Development & Testing
 
-To run the server locally against a real Google Sheet, authenticate Application Default Credentials with the Sheets read-only scope (using an account that has Viewer access to your Sheet):
+### Prerequisites
+
+- **Go `1.27+`**
+- Unit tests run **completely offline** without GCP credentials or a Google Sheet.
+
+### Running Against a Real Google Sheet
+
+To run the server locally against a live Sheet, authenticate Application Default Credentials with the Sheets read-only scope (using an account with Viewer access to your Sheet):
 
 ```bash
 gcloud auth application-default login \
   --scopes=https://www.googleapis.com/auth/spreadsheets.readonly,https://www.googleapis.com/auth/cloud-platform
 ```
 
-Run tests, static analysis, or start the server using `make` or standard `go` commands:
+If the Google Sheets API rejects user ADC requests with a missing quota project error, set your quota project explicitly:
 
 ```bash
-# With Make
-make test
-make coverage
-make vet
-make build
-GOOGLE_SHEET_ID="$SHEET_ID" make run
+gcloud auth application-default set-quota-project "$PROJECT_ID"
+```
 
-# Or directly with Go
+### Make Targets
+
+| Target | Description |
+| --- | --- |
+| `make help` | List available Makefile targets |
+| `make test` | Run unit tests with `-race` (offline, no GCP credentials needed) |
+| `make coverage` | Run tests with atomic coverage and print per-function summary |
+| `make bench` | Run Go benchmarks |
+| `make fmt` | Format Go source files (`gofmt`) |
+| `make vet` | Run `go vet` static analysis |
+| `make lint` | Run `golangci-lint` |
+| `make vulncheck` | Scan dependencies for vulnerabilities with `govulncheck` |
+| `make build` | Build all packages |
+| `make run` | Run the server locally (`GOOGLE_SHEET_ID="$SHEET_ID" make run`) |
+| `make clean` | Remove local build and coverage artifacts |
+
+Or run directly with Go:
+
+```bash
 go test -v -race ./...
 go vet ./...
 GOOGLE_SHEET_ID="$SHEET_ID" go run ./cmd/shortener
@@ -258,6 +306,17 @@ GOOGLE_SHEET_ID="$SHEET_ID" go run ./cmd/shortener
 
 To serve short links from your own domain (such as `go.example.com`) instead of `*.a.run.app`, attach a custom domain via [Cloud Run Domain Mappings](https://cloud.google.com/run/docs/mapping-custom-domains) or place a [Global External Application Load Balancer](https://cloud.google.com/run/docs/integrate/lb-custom-domains) in front of the service.
 
+When fronting Cloud Run with a Load Balancer and Cloud Armor, set the ingress annotation `run.googleapis.com/ingress: internal-and-cloud-load-balancing` on the Cloud Run service so clients cannot bypass the load balancer by calling the `*.a.run.app` URL directly.
+
+---
+
+## Security
+
+- **Sheet editor trust boundary**: Anyone with edit access to the Google Sheet controls all redirect destinations. Restrict Sheet edit access to trusted maintainers, enable version history review as needed, and grant the Cloud Run runtime service account **Viewer** (read-only) access only.
+- **Target validation & forwarding**: Only absolute `http://` and `https://` URLs with a non-empty hostname are accepted. Incoming subpaths and query parameters are appended to the matched target URL.
+- **Defensive headers & log privacy**: Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY`, plus `Cache-Control: no-store` on `302` redirects and `Content-Security-Policy: default-src 'none'` on the HTML 404 page. Query parameters are stripped/redacted from redirect info logs so sensitive tokens or PII are not written to Cloud Logging.
+- **Public exposure & rate limiting**: Granting `allUsers` invoker access exposes the service to public internet traffic. Cap `maxScale` to bound backend Sheet calls and consider fronting with a Load Balancer + Cloud Armor (with `run.googleapis.com/ingress: internal-and-cloud-load-balancing`) if you require rate limiting or WAF rules.
+
 ---
 
 ## Troubleshooting
@@ -267,33 +326,47 @@ To serve short links from your own domain (such as `go.example.com`) instead of 
 
 - Confirm the Google Sheets API (`sheets.googleapis.com`) is enabled in your GCP project.
 - Verify the Google Sheet is shared as **Viewer** with the exact Cloud Run runtime service account email (`<SERVICE_ACCOUNT>@<PROJECT_ID>.iam.gserviceaccount.com`), or with your user account when running locally via ADC.
+- When running locally with user ADC, ensure a quota project is set (`gcloud auth application-default set-quota-project "$PROJECT_ID"`).
 - Double-check that `GOOGLE_SHEET_ID` contains only the ID between `/d/` and `/edit`, with no extra slashes or query parameters.
+
+</details>
+
+<details>
+<summary><strong>HTTP 500 on cold start</strong></summary>
+
+If the very first Google Sheets API fetch fails before the in-memory cache has been populated, there are no stale entries to fall back to and the server returns HTTP `500` until a fetch succeeds. Check Cloud Logging for the underlying Sheets API error (such as permissions, invalid `GOOGLE_SHEET_ID`, or wrong `SHEET_NAME`).
 
 </details>
 
 <details>
 <summary><strong>allUsers IAM policy rejected by Organization Policy</strong></summary>
 
-If `gcloud run services set-iam-policy` or `--allow-unauthenticated` fails due to `constraints/iam.allowedPolicyMemberDomains`, your GCP organization restricts public access. Follow Google Cloud's guide on [allowing public access on Cloud Run](https://cloud.google.com/run/docs/authenticating/public) or front the service with an authorized load balancer/proxy.
+If `add-iam-policy-binding`, `set-iam-policy`, or `--allow-unauthenticated` fails due to `constraints/iam.allowedPolicyMemberDomains`, your GCP organization restricts public access. Follow Google Cloud's guide on [allowing public access on Cloud Run](https://cloud.google.com/run/docs/authenticating/public) or front the service with an authorized load balancer/proxy.
 
 </details>
 
 <details>
 <summary><strong>Edits in the Google Sheet are not appearing immediately</strong></summary>
 
-Wait up to `CACHE_TTL` (default `5s`) for the in-memory cache to expire on active Cloud Run instances. If the Sheets API returned a transient error, the server intentionally serves stale cached data until the next retry window (`CACHE_TTL`) passes.
+Wait up to `CACHE_TTL` (default `5s`, or `30s` in `service.example.yaml`) for the in-memory cache to expire on active Cloud Run instances. If the Sheets API returned a transient error, the server intentionally serves stale cached data and retries with exponential backoff capped at `max(CACHE_TTL, 5m)`.
 
 </details>
 
 <details>
 <summary><strong>A shortcut row is missing or not redirecting</strong></summary>
 
-Check Cloud Run logs in Cloud Logging for `WARNING` entries:
-- `skipping invalid shortcut URL` — Column B must be an absolute `http://` or `https://` URL with a host.
+Blank, short, or non-string rows are skipped silently. For other issues, check Cloud Logging for `WARNING` entries:
+- `skipping invalid shortcut URL` — Column B must be an absolute `http://` or `https://` URL with a non-empty hostname.
 - `duplicate shortcut, overwriting previous value` — Another row lower in the Sheet uses the same shortcut key.
 - If your links live on a tab other than the first tab, make sure `SHEET_NAME` is set to match the tab name exactly.
 
 </details>
+
+---
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, TDD workflow, local checks, and PR guidelines.
 
 ---
 

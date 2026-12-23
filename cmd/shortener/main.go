@@ -1,3 +1,5 @@
+// Command shortener runs an HTTP URL shortener backed by a Google Sheet,
+// designed for deployment on Google Cloud Run.
 package main
 
 import (
@@ -21,7 +23,7 @@ import (
 const (
 	defaultPort            = "8080"
 	defaultCacheTTL        = 5 * time.Second
-	defaultShutdownTimeout = 10 * time.Second
+	defaultShutdownTimeout = 8 * time.Second
 )
 
 type config struct {
@@ -85,8 +87,17 @@ func loadConfig(getenv func(string) string) (config, error) {
 func newLogger(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-			if len(groups) == 0 && a.Key == slog.LevelKey {
+			if len(groups) > 0 {
+				return a
+			}
+			switch a.Key {
+			case slog.LevelKey:
 				a.Key = "severity"
+				if lvl, ok := a.Value.Any().(slog.Level); ok && lvl == slog.LevelWarn {
+					a.Value = slog.StringValue("WARNING")
+				}
+			case slog.MessageKey:
+				a.Key = "message"
 			}
 			return a
 		},
@@ -118,7 +129,7 @@ func run(ctx context.Context, deps runDeps) error {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
 
-	db := redirect.NewCachedURLMap(cfg.cacheTTL, sheetsProv)
+	db := redirect.NewCachedURLMapWithContext(ctx, cfg.cacheTTL, sheetsProv)
 	srv := redirect.NewServer(db, cfg.homeRedirect, cfg.fourZeroFourRedirect)
 	httpSrv := redirect.NewHTTPServer(ln.Addr().String(), srv)
 
@@ -153,9 +164,17 @@ func run(ctx context.Context, deps runDeps) error {
 	}
 }
 
-func main() {
-	slog.SetDefault(newLogger(os.Stdout))
+func executeMain(ctx context.Context, stdout io.Writer, deps runDeps) int {
+	slog.SetDefault(newLogger(stdout))
 
+	if err := run(ctx, deps); err != nil {
+		slog.Error("server exited with error", "error", err)
+		return 1
+	}
+	return 0
+}
+
+func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -170,9 +189,9 @@ func main() {
 		shutdownTimeout: defaultShutdownTimeout,
 	}
 
-	if err := run(ctx, deps); err != nil {
-		slog.Error("server exited with error", "err", err)
-		stop()
-		os.Exit(1)
+	code := executeMain(ctx, os.Stdout, deps)
+	stop()
+	if code != 0 {
+		os.Exit(code)
 	}
 }

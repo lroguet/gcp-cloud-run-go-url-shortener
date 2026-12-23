@@ -1,24 +1,35 @@
+// Package sheets provides a Google Sheets-backed redirect mapping provider.
 package sheets
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math/rand/v2"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	sheetsapi "google.golang.org/api/sheets/v4"
 )
 
-const defaultTimeout = 10 * time.Second
+const (
+	defaultTimeout    = 10 * time.Second
+	defaultMaxRetries = 2
+	defaultRetryDelay = 100 * time.Millisecond
+)
 
 // Provider queries redirect mappings from a Google Sheet.
 type Provider struct {
 	googleSheetsID string
 	sheetName      string
 	timeout        time.Duration
+	retryDelay     time.Duration
 	srv            *sheetsapi.Service
 }
 
@@ -40,15 +51,17 @@ func NewProvider(ctx context.Context, sheetID, sheetName string, opts ...option.
 
 	return &Provider{
 		googleSheetsID: trimmedID,
-		sheetName:      sheetName,
+		sheetName:      strings.TrimSpace(sheetName),
 		timeout:        defaultTimeout,
+		retryDelay:     defaultRetryDelay,
 		srv:            srv,
 	}, nil
 }
 
 // Query retrieves columns A and B from the configured Google Sheet.
 func (p *Provider) Query(ctx context.Context) ([][]interface{}, error) {
-	if strings.TrimSpace(p.googleSheetsID) == "" {
+	trimmedID := strings.TrimSpace(p.googleSheetsID)
+	if trimmedID == "" {
 		return nil, errors.New("GOOGLE_SHEET_ID not set")
 	}
 	if p.srv == nil {
@@ -60,28 +73,108 @@ func (p *Provider) Query(ctx context.Context) ([][]interface{}, error) {
 		timeout = defaultTimeout
 	}
 
+	baseDelay := p.retryDelay
+	if baseDelay <= 0 {
+		baseDelay = defaultRetryDelay
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	readRange := "A:B"
-	if p.sheetName != "" {
-		escaped := strings.ReplaceAll(p.sheetName, "'", "''")
-		readRange = fmt.Sprintf("'%s'!A:B", escaped)
-	}
+	readRange := buildReadRange(p.sheetName)
 
-	slog.InfoContext(ctx, "querying Google Sheets",
-		"sheet_id", p.googleSheetsID,
+	slog.DebugContext(ctx, "querying Google Sheets",
 		"range", readRange,
 	)
 
-	resp, err := p.srv.Spreadsheets.Values.Get(p.googleSheetsID, readRange).Context(ctx).Do()
-	if err != nil {
-		return nil, fmt.Errorf("unable to retrieve data from sheet: %w", err)
+	var lastErr error
+	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("unable to retrieve data from sheet: %w", err)
+		}
+
+		resp, err := p.srv.Spreadsheets.Values.Get(trimmedID, readRange).Context(ctx).Do()
+		if err == nil {
+			slog.DebugContext(ctx, "retrieved rows from Google Sheets",
+				"row_count", len(resp.Values),
+			)
+			return resp.Values, nil
+		}
+
+		lastErr = err
+		if attempt == defaultMaxRetries || !isRetryableError(err) || ctx.Err() != nil {
+			break
+		}
+
+		delay := retryBackoff(baseDelay, attempt)
+		slog.DebugContext(ctx, "retrying Google Sheets query after transient error",
+			"attempt", attempt+1,
+			"max_attempts", defaultMaxRetries+1,
+			"backoff", delay,
+			"error", err,
+		)
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("unable to retrieve data from sheet: %w", ctx.Err())
+		}
 	}
 
-	slog.InfoContext(ctx, "retrieved rows from Google Sheets",
-		"row_count", len(resp.Values),
-	)
+	return nil, fmt.Errorf("unable to retrieve data from sheet: %w", lastErr)
+}
 
-	return resp.Values, nil
+func buildReadRange(sheetName string) string {
+	trimmed := strings.TrimSpace(sheetName)
+	if trimmed == "" {
+		return "A:B"
+	}
+	escaped := strings.ReplaceAll(trimmed, "'", "''")
+	return fmt.Sprintf("'%s'!A:B", escaped)
+}
+
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case http.StatusTooManyRequests,
+			http.StatusInternalServerError,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout()
+	}
+
+	return false
+}
+
+func retryBackoff(base time.Duration, attempt int) time.Duration {
+	backoff := base << attempt
+	if backoff <= 1 {
+		return backoff
+	}
+	half := backoff / 2
+	//nolint:gosec // non-cryptographic jitter for retry backoff
+	return half + time.Duration(rand.Int64N(int64(half)+1))
 }

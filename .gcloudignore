@@ -1,0 +1,24 @@
+# Exclude non-build files from gcloud builds submit / gcloud run deploy --source .
+.gcloudignore
+.gitignore
+.git/
+.github/
+*.yaml
+*_test.go
+**/*_test.go
+.env
+.env.*
+*credentials*.json
+service-account*.json
+/shortener
+*.test
+coverage.*
+junit.xml
+README.md
+CONTRIBUTING.md
+Makefile
+LICENSE
+.golangci.yml
+.DS_Store
+.vscode/
+.idea/
