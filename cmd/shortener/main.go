@@ -153,7 +153,9 @@ func run(ctx context.Context, deps runDeps) error {
 
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			_ = httpSrv.Close()
-			<-errCh
+			if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				return fmt.Errorf("HTTP server shutdown failed: %w", errors.Join(err, serveErr))
+			}
 			return fmt.Errorf("HTTP server shutdown failed: %w", err)
 		}
 		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
